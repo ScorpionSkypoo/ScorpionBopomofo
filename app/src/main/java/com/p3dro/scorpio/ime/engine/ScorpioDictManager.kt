@@ -88,6 +88,9 @@ class ScorpioDictManager private constructor(private val context: Context) {
         private const val ABBREV_COST = 1.5
         // 簡拼讀音清單（abbrevSyllableChoices）最多列幾個讀音；算比例時每組聲母最多看幾個詞
         const val ABBREV_CHOICES_MAX = 16
+        /** 完整音節讀音清單最多幾個、鄰鍵懲罰多少以內才列（按在鍵中央時正交鄰鍵約 1.2、斜角 1.7） */
+        const val FULL_CHOICES_MAX = 8
+        private const val FULL_CHOICE_MAX_PENALTY = 2.0
         const val ABBREV_CHOICES_SCAN = 400
         // 字典接續詞（bigram 資料包）存 ln P(next | prev)，乘這個換成 log10（1 / ln 10）
         private const val LN_TO_LOG10 = 0.4342944819032518
@@ -1978,7 +1981,8 @@ class ScorpioDictManager private constructor(private val context: Context) {
      */
     /** 鄰鍵與懲罰：由空間模型依落點與個人化偏移計算（高斯負對數機率差） */
     private fun neighborKeys(touch: BopomofoComposer.TouchPoint): List<Pair<Char, Double>> =
-        spatial.neighborPenalties(touch)
+        // 從讀音清單點進來的（synthetic）是使用者指定的讀音，不再當成按歪
+        if (touch.synthetic) emptyList() else spatial.neighborPenalties(touch)
 
     // 字典中出現過的所有單音節（無聲調），用來判斷輸入是否「拼不起來」；記下是哪一份詞庫算的，
     // 算到一半詞庫換掉（安裝、開關資料包）時，用舊詞庫算的不會被當成新詞庫的
@@ -2692,6 +2696,43 @@ class ScorpioDictManager private constructor(private val context: Context) {
     }
 
 
+    /**
+     * 完整音節的讀音清單（展開面板左欄，跟簡拼讀音清單同一欄）：第一個音節打的讀音排第一，
+     * 再列按歪的鄰鍵、按下當下改判前的鍵、慣性打錯、模糊音拼得起來的讀音（照懲罰排）。
+     * 打 ㄈㄢㄏㄨㄚ 被修正成「蘭花」時，左欄有 ㄈㄢ、ㄌㄢ…，點 ㄈㄢ 就鎖定這個讀音、只列番、凡、翻花、繁華這些。
+     * 第一個音節是簡拼（只打聲母）時交給 abbrevSyllableChoices；只打一個音節、拼不出兩種讀音時是 null
+     */
+    suspend fun fullSyllableChoices(syllables: List<String>, touches: List<BopomofoComposer.TouchPoint>, limit: Int = FULL_CHOICES_MAX): AbbrevChoices? = withContext(Dispatchers.IO) {
+        if (syllables.size < 2) return@withContext null
+        val typed = syllables[0]
+        val first = toToneless(typed.replace("ˉ", ""))
+        if (first.length < 2 || !isValidSyllable(first)) return@withContext null
+        val pen = LinkedHashMap<String, Double>()
+        fun put(r: String, p: Double) {
+            if (r.length < 2 || !isValidSyllable(r)) return
+            if (p < (pen[r] ?: Double.MAX_VALUE)) pen[r] = p
+        }
+        put(first, 0.0)
+        for (t in touches.take(typed.length)) {
+            val i = first.indexOf(t.char)
+            if (i < 0) continue
+            if (t.rawChar != t.char) put(first.substring(0, i) + t.rawChar + first.substring(i + 1), 0.3)
+            // 點選過的讀音沒有落點：照按在鍵中央算，清單才不會點了就只剩一個
+            val touch = if (t.synthetic) BopomofoComposer.TouchPoint(t.char) else t
+            for ((nb, p) in spatial.neighborPenalties(touch)) {
+                if (p > FULL_CHOICE_MAX_PENALTY || BopomofoComposer.TONES.contains(nb)) continue
+                put(first.substring(0, i) + nb + first.substring(i + 1), p)
+            }
+        }
+        for ((intended, _) in typoFixes(first)) put(intended, 0.5)
+        for ((v, p) in fuzzy.variants(first)) put(v, p)
+        if (pen.size < 2) return@withContext null
+        val freq = syllableFrequencies()
+        val sorted = pen.entries.sortedWith(compareBy<Map.Entry<String, Double>> { if (it.key == first) 0 else 1 }
+            .thenBy { it.value }.thenByDescending { freq[it.key] ?: 0.0 }.thenBy { it.key }).take(limit).map { it.key }
+        AbbrevChoices(0, sorted, sorted.map { 1.0 / sorted.size })
+    }
+
     /** corrective：把打的注音改成別的（按錯鄰鍵、慣性打錯、模糊音）；補介音、簡拼展開不算 */
     data class SyllableVariant(val text: String, val penalty: Double, val corrective: Boolean = false)
 
@@ -2715,6 +2756,8 @@ class ScorpioDictManager private constructor(private val context: Context) {
 
         // (A) 原始無聲調音節 s
         putMin(s, 0.0)
+        // 從讀音清單點選的讀音（整個音節都是 synthetic）：使用者指定的，不展開、不修正
+        if (touches.isNotEmpty() && s.all { touches[it]?.synthetic == true }) return listOf(SyllableVariant(s, 0.0))
 
         // (B) 雙碼音節漏打介音展開（嚴格限制國語語音規則相容組合，避免 ㄏㄣ 被篡改為 ㄏㄨㄣ 混）
         if (s.length == 2 && BopomofoComposer.INITIALS.contains(s[0]) && BopomofoComposer.FINALS.contains(s[1])) {

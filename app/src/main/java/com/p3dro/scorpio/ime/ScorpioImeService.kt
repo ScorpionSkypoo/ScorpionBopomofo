@@ -3438,7 +3438,11 @@ class ScorpioImeService : InputMethodService() {
                 showExpandedWords(rvGrid, candidateAdapter?.currentList ?: emptyList())
                 return@launch
             }
-            showAbbrevReadings(if (composer.decoder == null) dictManager.abbrevSyllableChoices(composer.getAbbrevSyllables()) else null, rvGrid)
+            // 左欄讀音清單：有簡拼列簡拼的讀音，打完整的音節列第一個音節的讀音（打的、按歪的鄰鍵…），點了就鎖定那個讀音
+            showAbbrevReadings(if (composer.decoder == null) {
+                val abbrevSyls = composer.getAbbrevSyllables()
+                dictManager.abbrevSyllableChoices(abbrevSyls) ?: dictManager.fullSyllableChoices(abbrevSyls, composer.getTouchPoints())
+            } else null, rvGrid)
             val groups = dictManager.getCandidateGroups(composer.getAllSegmentations(), composer.hasExplicitTone(), contextWord, zhuyinTouches(), prevWord2 = contextWord2)
             if (inlineSymbols || (groups.emoji.isEmpty() && groups.kaomoji.isEmpty())) {
                 layoutExpandedHeader?.visibility = View.GONE
