@@ -1746,6 +1746,9 @@ class ScorpioDictManager private constructor(private val context: Context) {
         val learnedSingles = HashSet<String>()
         // 前 2 音節的雙字前綴詞（長打短選用，見下面「雙字前綴穿插」）
         val prefix2Words = ArrayList<String>(2)
+        // 首音節被鄰鍵修正換掉時，打的那個讀音的單字（見下面 typedFirst）
+        val typedSingles = HashMap<String, Double>()
+        val typedLearned = HashSet<String>()
         fun noteSingle(w: String, score: Double) { if (score > (firstSingles[w] ?: Double.NEGATIVE_INFINITY)) firstSingles[w] = score }
         if (primarySyllables.size > 1) {
             val firstSyllable = primarySyllables.first()
@@ -1778,6 +1781,23 @@ class ScorpioDictManager private constructor(private val context: Context) {
                 if (toneChars == null || h.word in toneChars) noteSingle(h.word, h.score)
             }
 
+            // 鄰鍵修正換掉了首音節（打 ㄈㄢㄏㄨㄚ 修成 ㄌㄢ-ㄏㄨㄚ 的「蘭花」）：組字區顯示的是打的讀音，它的單字也要列、也要穿插，
+            // 不然「番、凡、反」整個叫不出來，只剩修正後的「欄、藍」
+            val typedFirst = primaryInput.first().takeIf { primaryInput.size > 1 && primaryInput.size == primarySyllables.size && isValidSyllable(it) }
+                ?.takeIf { toToneless(it) != tonelessFirst }
+            if (typedFirst != null) {
+                val typedToneless = toToneless(typedFirst)
+                for (u in user.matches(typedToneless, typedFirst.replace("ˉ", ""), 5, singleChar = true)) {
+                    if (!isHanWord(u.word)) continue
+                    addScoredWord(u.word, 78.0 + minOf(decayedCount(u.count, u.lastUsed, now) * 1.5, 12.0))
+                    typedLearned.add(u.word)
+                }
+                for (h in words.byToneless(typedToneless, 30, singleChar = true)) {
+                    addScoredWord(h.word, h.score + 70.0)
+                    if (h.score > (typedSingles[h.word] ?: Double.NEGATIVE_INFINITY)) typedSingles[h.word] = h.score
+                }
+            }
+
             // 4. 若輸入 3 音節以上（例如 ㄏㄠ-ㄏㄠ-ㄎㄢ），額外補上前 2 音節的雙字前綴詞（例如「好好」）
             if (primarySyllables.size >= 3) {
                 val prefix2Toneless = toToneless(primarySyllables.take(2).joinToString("-"))
@@ -1808,14 +1828,19 @@ class ScorpioDictManager private constructor(private val context: Context) {
         // 首音節的單字穿插：比照 Gboard，打 ㄓㄣㄉㄜ 是「真的、真得、真、禎…」，想先選「真」不用翻過所有雙字詞
         // （原本單字排在所有詞後面，連「砧刀、站得、徵得」這種冷門、鄰鍵修正的詞都在「真」前面）。
         // 整串都是單打聲母（ㄒㄒ＝謝謝）是一個簡拼詞，不拆
-        if (PARTIAL_SINGLE_COUNT > 0 && primaryInput.size >= 2 && (firstSingles.isNotEmpty() || learnedSingles.isNotEmpty()) &&
+        if (PARTIAL_SINGLE_COUNT > 0 && primaryInput.size >= 2 && (firstSingles.isNotEmpty() || learnedSingles.isNotEmpty() || typedSingles.isNotEmpty()) &&
             !primaryInput.all { toToneless(it).let { t -> t.length == 1 && t[0] in BopomofoComposer.INITIALS } }
         ) {
             val topDict = firstSingles.values.maxOrNull() ?: Double.NEGATIVE_INFINITY
-            val singles = ranked.filter { w -> w in learnedSingles || firstSingles[w]?.let { it >= topDict - PARTIAL_SINGLE_RANGE } == true }.take(PARTIAL_SINGLE_COUNT)
+            val topTyped = typedSingles.values.maxOrNull() ?: Double.NEGATIVE_INFINITY
+            // 首音節被修正時，打的讀音先佔一半（打 ㄈㄢㄏㄨㄚ：番、凡，再接修正後的欄、藍）
+            val typedPick = if (typedSingles.isEmpty() && typedLearned.isEmpty()) emptyList()
+                else ranked.filter { w -> w in typedLearned || typedSingles[w]?.let { it >= topTyped - PARTIAL_SINGLE_RANGE } == true }.take((PARTIAL_SINGLE_COUNT + 1) / 2)
+            val singles = (typedPick + ranked.filter { w -> w !in typedPick && (w in learnedSingles || firstSingles[w]?.let { it >= topDict - PARTIAL_SINGLE_RANGE } == true) })
+                .take(PARTIAL_SINGLE_COUNT)
             val strong = ranked.indexOfFirst { (pool[it] ?: Double.NEGATIVE_INFINITY) < poolBest - PARTIAL_SINGLE_MARGIN }.let { if (it < 0) ranked.size else it }
             val at = minOf(strong.coerceIn(1, PARTIAL_SINGLE_AT), ranked.size - singles.size)
-            if (singles.isNotEmpty() && ranked.indexOf(singles.last()) > at + singles.size - 1) {
+            if (singles.isNotEmpty() && singles.maxOf { ranked.indexOf(it) } > at + singles.size - 1) {
                 ranked.removeAll(singles.toSet())
                 ranked.addAll(minOf(at, ranked.size), singles)
             }
