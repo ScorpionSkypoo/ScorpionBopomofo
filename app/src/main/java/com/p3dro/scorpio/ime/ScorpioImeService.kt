@@ -884,6 +884,7 @@ class ScorpioImeService : InputMethodService() {
     }
 
     private fun updateBarVisibility() {
+        dismissDeleteConfirmation() // 打字、換鍵盤都當作取消（英文、倉頡也是）
         val hasPredictions = (candidateAdapter?.currentList?.isNotEmpty() == true)
         val hasContent = composer.isComposing || englishWordBuffer.isNotEmpty() || codeBuffer.isNotEmpty() || hasPredictions
         if (hasContent) {
@@ -2762,6 +2763,19 @@ class ScorpioImeService : InputMethodService() {
      */
     private fun showCandidateDeleteConfirmation(word: String) {
         if (word.isBlank()) return
+        showDeleteConfirmation("從個人學習庫移除「$word」？") {
+            serviceScope.launch {
+                dictManager.deleteUserWord(word)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@ScorpioImeService, "已移除「$word」", Toast.LENGTH_SHORT).show()
+                    updateComposingAndCandidates()
+                }
+            }
+        }
+    }
+
+    /** 候選列位置的「移除？」確認列（候選字、最近使用的 Emoji／顏文字共用） */
+    private fun showDeleteConfirmation(message: String, onConfirm: () -> Unit) {
         val bar = keyboardRootView?.findViewById<FrameLayout>(R.id.candidate_bar_container) ?: return
         keyboardRootView?.let { triggerHaptic(it) }
         dismissDeleteConfirmation()
@@ -2788,7 +2802,7 @@ class ScorpioImeService : InputMethodService() {
             // 底色用鍵盤的圓角底（鍵盤不一定整個依圓角裁切，直接塗方形底色左上右上會露出直角）
             background = ui.getDrawable(R.drawable.bg_keyboard_root)
             addView(TextView(ui).apply {
-                text = "從個人學習庫移除「$word」？"
+                text = message
                 textSize = 15f
                 setTextColor(primary)
                 maxLines = 1
@@ -2798,13 +2812,7 @@ class ScorpioImeService : InputMethodService() {
             addView(button("取消", ui.getColor(R.color.ime_key_function_bg), primary) { dismissDeleteConfirmation() }, lp())
             addView(button("移除", ui.getColor(R.color.ime_key_action_bg), ui.getColor(R.color.ime_key_action_icon)) {
                 dismissDeleteConfirmation()
-                serviceScope.launch {
-                    dictManager.deleteUserWord(word)
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@ScorpioImeService, "已移除「$word」", Toast.LENGTH_SHORT).show()
-                        updateComposingAndCandidates()
-                    }
-                }
+                onConfirm()
             }, lp())
         }
         bar.addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -2968,6 +2976,11 @@ class ScorpioImeService : InputMethodService() {
         refreshRecentBar()
     }
 
+    private fun removeRecentSymbol(s: String) {
+        prefs.edit().putString(PREF_RECENT_LIST, recentSymbols().filter { it != s }.joinToString(RECENT_SEP)).apply()
+        refreshRecentBar()
+    }
+
     private fun refreshRecentBar() {
         val box = keyboardRootView?.findViewById<LinearLayout>(R.id.layout_recent) ?: return
         box.removeAllViews()
@@ -2996,6 +3009,11 @@ class ScorpioImeService : InputMethodService() {
                     currentInputConnection?.commitText(item, 1)
                     recordRecentSymbol(item)
                     updateBarVisibility()
+                }
+                // 長按：從最近使用列移除（再用到會重新出現）
+                setOnLongClickListener {
+                    showDeleteConfirmation("從最近使用移除「$item」？") { removeRecentSymbol(item) }
+                    true
                 }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
